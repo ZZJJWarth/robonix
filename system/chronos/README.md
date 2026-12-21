@@ -33,3 +33,5 @@ Pilot discovers `robonix/system/chronos/get_wall_time` through Atlas. Executor c
 Run `cargo test -p robonix-chronos`; `grpc_process` launches a separate daemon and exercises discovery, observation submission, repeated stream delivery and lifecycle shutdown. Rebuild stubs from the Chronos contracts and message IDL before connecting.
 
 Run the collector tests with `cargo test -p robonix-chronos --test collector_process` and `python -m unittest discover -s system/chronos/tests -p test_collector.py`. Source a ROS environment with `rclpy` and `sensor_msgs`, then add `-- --include-ignored` to the Cargo command to run the ROS process tests too.
+
+`config.spec` describes the fields accepted under `system.chronos`. To test boot with a camera that registers after Chronos, build with `cargo build -p robonix-cli -p robonix-atlas -p robonix-chronos`. Source ROS 2 and run `python3 system/chronos/tests/rbnx_boot_smoke.py` with `rclpy`, `sensor_msgs`, `grpcio-tools` and PyYAML installed. Set `CARGO_TARGET_DIR` if Cargo writes outside `target/`. The test starts its own Atlas and Chronos, waits for a fitted camera model and checks shutdown.
