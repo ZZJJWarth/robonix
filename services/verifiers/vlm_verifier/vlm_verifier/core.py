@@ -7,6 +7,7 @@ import logging
 from .vlm import InsufficientEvidence, strict_object
 
 log = logging.getLogger("vlm_verifier")
+_MODEL_TIMEOUT = 40.0
 
 
 def camera_provider_ids(args):
@@ -39,25 +40,50 @@ def parse_envelope(raw):
     return envelope
 
 
-async def verify(call_id, raw, observe, evaluate):
-    """Bound all work to 50 seconds and keep each request's evidence isolated."""
+def check_reference(start, current):
+    if current is None or current[1:] != start[1:] or current[0] < start[0]:
+        raise OSError("Chronos reference interrupted during verification")
+
+
+async def verify(call_id, raw, observe, evaluate, reference=None):
+    """Keep robot evidence waits separate from real model limits."""
     if not isinstance(call_id, str) or not call_id.strip():
         raise ValueError("call_id is required")
     envelope = parse_envelope(raw)
+    start = reference() if reference is not None else None
+    if reference is not None and start is None:
+        raise OSError("Chronos reference unavailable")
 
-    async def run():
+    try:
         providers = camera_provider_ids(envelope["verifier_args"])
         captures = [asyncio.create_task(observe(provider)) for provider in providers]
         try:
-            frames = await asyncio.wait_for(asyncio.gather(*captures), 5)
+            frames = await asyncio.gather(*captures)
         finally:
             for capture in captures:
                 capture.cancel()
             await asyncio.gather(*captures, return_exceptions=True)
-        return await asyncio.wait_for(evaluate(envelope, dict(zip(providers, frames))), 40)
-
-    try:
-        verdict = await asyncio.wait_for(run(), 50)
+        if reference is not None:
+            check_reference(start, reference())
+        identity = start[1:] if start is not None else None
+        model = asyncio.create_task(evaluate(envelope, dict(zip(providers, frames)), identity))
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + _MODEL_TIMEOUT
+        try:
+            while True:
+                remaining = deadline - loop.time()
+                if remaining <= 0:
+                    raise asyncio.TimeoutError()
+                done, _ = await asyncio.wait({model}, timeout=min(.1, remaining))
+                if reference is not None:
+                    check_reference(start, reference())
+                if done:
+                    verdict = model.result()
+                    break
+        finally:
+            if not model.done():
+                model.cancel()
+            await asyncio.gather(model, return_exceptions=True)
     except asyncio.CancelledError:
         log.info("call_id=%r verification cancelled", call_id)
         raise

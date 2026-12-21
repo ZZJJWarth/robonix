@@ -63,7 +63,7 @@ Incremental input follows `START → NODE / CLOSE → END`. Execution can begin 
 
 Async MCP capabilities register both `<contract_id>/status` and `<contract_id>/cancel`; registering only one is an error. Executor polls status every 2 seconds until `SUCCEEDED`, `FAILED`, `CANCELED`, or `TIMEOUT`. Status responses provide `state` and optional `detail`. The initial response's `run_id` identifies subsequent status/cancel requests; without it, the provider must resolve the current or latest run. Calls without either sub-contract complete when their initial response returns.
 
-MCP sessions, companion discovery, and execution ownership are handled by the Atlas client library. The main channel stays allocated until termination is confirmed. Cancellation waits for terminal status; a timeout or status error reports the channel ID and retains the execution independently of the RTDL plan. `control_plan.completed` does not claim that a retained execution stopped. Verifier deadlines also retain calls whose termination is unconfirmed.
+MCP sessions, companion discovery, and execution ownership are handled by the Atlas client library. The main channel stays allocated until termination is confirmed. Cancellation waits for terminal status; a timeout or status error reports the channel ID and retains the execution independently of the RTDL plan. `control_plan.completed` does not claim that a retained execution stopped. Verifier deadlines also retain calls whose termination is unconfirmed. For `vlm_verifier`, MCP progress from the current request renews the 60-second deadline while the verifier waits for a simulated camera. Cancelling the plan stops the wait and requests MCP cancellation.
 
 Verification is optional. Configure it in the deployment manifest:
 

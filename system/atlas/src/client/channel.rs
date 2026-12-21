@@ -220,6 +220,8 @@ pub struct Channel<C: ChannelContract = Mcp> {
     pub params: pb::TransportParams,
     /// Request metadata attached to the clone that invokes a gRPC call.
     grpc_metadata: MetadataMap,
+    /// Opt-in MCP idle deadline and notification when the caller stops waiting.
+    progress_timeout: Option<(Duration, watch::Sender<()>)>,
     /// Keeps the call slot occupied until all local RPC work stops.
     call_permit: Option<Arc<OwnedSemaphorePermit>>,
     /// Shared ownership prevents dropping a handle from releasing active work.
@@ -417,6 +419,7 @@ impl AtlasClient {
             channel_id,
             params,
             grpc_metadata: MetadataMap::new(),
+            progress_timeout: None,
             call_permit: None,
             execution: Arc::new(Execution {
                 atlas: self.inner.clone(),
@@ -472,6 +475,20 @@ impl AtlasClient {
             .insert(ch.channel_id.clone(), Box::new(ch.clone()));
         robonix_scribe::debug!("[atlas-client] prepared channel {}", ch.channel_id);
         Ok(ch)
+    }
+}
+
+impl Channel<Mcp> {
+    /// Renew the idle deadline only on MCP progress for this request.
+    pub async fn call_with_progress_timeout(
+        &self,
+        request: Value,
+        timeout: Duration,
+    ) -> Result<Value> {
+        let mut channel = self.clone();
+        let (stop, _waiting) = watch::channel(());
+        channel.progress_timeout = Some((timeout, stop));
+        channel.call(request).await
     }
 }
 
@@ -592,13 +609,42 @@ impl<C: ChannelContract> Channel<C> {
             .rsplit('/')
             .next()
             .unwrap_or(&self.contract_id);
-        let result = client
-            .call_tool(
-                rmcp::model::CallToolRequestParams::new(name.to_owned())
-                    .with_arguments(request.as_object().cloned().unwrap()),
+        let params = rmcp::model::CallToolRequestParams::new(name.to_owned())
+            .with_arguments(request.as_object().cloned().unwrap());
+        let result = if let Some((timeout, stop)) = &self.progress_timeout {
+            use rmcp::model::{CallToolRequest, ClientRequest, ServerResult};
+            use rmcp::service::PeerRequestOptions;
+            let handle = tokio::time::timeout(
+                *timeout,
+                client.send_request_with_option(
+                    ClientRequest::CallToolRequest(CallToolRequest::new(params)),
+                    PeerRequestOptions::with_timeout(*timeout).reset_timeout_on_progress(),
+                ),
             )
             .await
-            .context("MCP protocol error")?;
+            .context("MCP submission timed out")??;
+            let request_id = handle.id.clone();
+            let response = tokio::select! {
+                reply = handle.await_response() => reply?,
+                _ = stop.closed() => {
+                    tokio::time::timeout(Duration::from_secs(2), client.notify_cancelled(
+                        rmcp::model::CancelledNotificationParam {
+                            request_id, reason: Some("caller stopped waiting".into()),
+                        },
+                    )).await.context("MCP cancellation timed out")??;
+                    bail!("MCP caller stopped waiting");
+                }
+            };
+            let ServerResult::CallToolResult(result) = response else {
+                bail!("unexpected MCP tool response")
+            };
+            result
+        } else {
+            client
+                .call_tool(params)
+                .await
+                .context("MCP protocol error")?
+        };
         let text = result
             .content
             .iter()

@@ -133,7 +133,8 @@ async fn request_verdict(
         atlas,
         runtime,
         &node.plan_id,
-        Some(VERIFICATION_TIMEOUT),
+        VERIFICATION_TIMEOUT,
+        verifier_call.provider_id == VLM_VERIFIER_PROVIDER_ID,
     )
     .await;
     if !response.success {

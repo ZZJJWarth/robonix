@@ -3991,6 +3991,7 @@ dependencies = [
     { name = "httpx" },
     { name = "pillow" },
     { name = "robonix-api" },
+    { name = "robonix-chronos-clock" },
 ]
 
 [package.metadata]
@@ -3999,6 +4000,7 @@ requires-dist = [
     { name = "httpx" },
     { name = "pillow", specifier = ">=10" },
     { name = "robonix-api", editable = "pylib/robonix-api" },
+    { name = "robonix-chronos-clock", editable = "system/chronos/clock" },
 ]
 
 [[package]]

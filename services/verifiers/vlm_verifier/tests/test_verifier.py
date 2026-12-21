@@ -491,7 +491,7 @@ class RequestTests(unittest.IsolatedAsyncioTestCase):
             result = await core.verify("call", json.dumps(envelope()), observe, evaluate)
             self.assertIs(result["passed"], passed)
             observe.assert_awaited_once_with("wrist")
-            evaluate.assert_awaited_once_with(envelope(), {"wrist": b"image"})
+            evaluate.assert_awaited_once_with(envelope(), {"wrist": b"image"}, None)
 
     async def test_insufficient_evidence_keeps_a_safe_unavailable_reason(self):
         with self.assertRaisesRegex(RuntimeError, "unavailable.*insufficient visual evidence") as caught:
@@ -514,7 +514,7 @@ class RequestTests(unittest.IsolatedAsyncioTestCase):
         data["verifier_args"] = {"camera_provider_ids": ["head", "wrist"]}
         evaluate = AsyncMock(return_value={"passed": True, "detail": "visible"})
         await core.verify("call", json.dumps(data), observe, evaluate)
-        evaluate.assert_awaited_once_with(data, {"head": b"head", "wrist": b"wrist"})
+        evaluate.assert_awaited_once_with(data, {"head": b"head", "wrist": b"wrist"}, None)
 
     async def test_camera_failure_cancels_other_captures_and_skips_model(self):
         entered = asyncio.Event()
@@ -562,7 +562,7 @@ class RequestTests(unittest.IsolatedAsyncioTestCase):
             await asyncio.sleep(0.01 if provider == "a" else 0)
             return provider.encode()
 
-        async def evaluate(context, images):
+        async def evaluate(context, images, identity):
             provider = context["verifier_args"]["camera_provider_id"]
             self.assertEqual(images, {provider: provider.encode()})
             return {"passed": True, "detail": provider}
@@ -590,19 +590,128 @@ class RequestTests(unittest.IsolatedAsyncioTestCase):
             await task
         self.assertTrue(stopped.is_set())
 
-    async def test_timeout_budgets(self):
-        """Check timeout budgets."""
-        original = asyncio.wait_for
-        budgets = []
+    async def test_observation_wait_does_not_spend_the_model_deadline(self):
+        async def observe(_):
+            await asyncio.sleep(.03)
+            return b"frame"
 
-        async def track(awaitable, timeout):
-            budgets.append(timeout)
-            return await original(awaitable, timeout)
+        with patch("vlm_verifier.core._MODEL_TIMEOUT", .01):
+            verdict = await core.verify("call", json.dumps(envelope()), observe,
+                                         AsyncMock(return_value={"passed": True, "detail": "x"}))
+        self.assertTrue(verdict["passed"])
 
-        with patch("vlm_verifier.core.asyncio.wait_for", side_effect=track):
-            await core.verify("call", json.dumps(envelope()), AsyncMock(return_value=b"x"),
-                              AsyncMock(return_value={"passed": True, "detail": "x"}))
-        self.assertEqual(budgets, [50, 5, 40])
+    async def test_model_timeout_and_reset_reject_pending_results(self):
+        async def stalled_model(*_):
+            await asyncio.sleep(10)
+
+        with patch("vlm_verifier.core._MODEL_TIMEOUT", .01):
+            with self.assertRaisesRegex(RuntimeError, "TimeoutError"):
+                await core.verify("call", json.dumps(envelope()), AsyncMock(return_value=b"frame"),
+                                  stalled_model)
+        reading = [(0, 1, 1)]
+
+        async def reset_model(*_):
+            reading[0] = (0, 2, 1)
+            return {"passed": True, "detail": "old"}
+
+        with self.assertRaisesRegex(RuntimeError, "OSError"):
+            await core.verify("call", json.dumps(envelope()), AsyncMock(return_value=b"frame"),
+                              reset_model, reference=lambda: reading[0])
+
+        reading[0] = (0, 1, 1)
+        entered, canceled = asyncio.Event(), asyncio.Event()
+
+        async def pending_model(*_):
+            entered.set()
+            try:
+                await asyncio.sleep(10)
+            finally:
+                canceled.set()
+
+        task = asyncio.create_task(core.verify(
+            "call", json.dumps(envelope()), AsyncMock(return_value=b"frame"),
+            pending_model, reference=lambda: reading[0]))
+        await entered.wait()
+        reading[0] = (0, 2, 1)
+        with self.assertRaisesRegex(RuntimeError, "OSError"):
+            await asyncio.wait_for(task, .5)
+        self.assertTrue(canceled.is_set())
+
+
+class CameraWaitTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.reading = (0, 1, 1)
+        self.pool = camera.CameraPool(Mock(), "test")
+        self.pool._reference = Mock(kind="ros_time", read=lambda: self.reading)
+        backend = patch("robonix_api.ros.RosBackend.get")
+        self.node = backend.start().return_value.node
+        self.addCleanup(backend.stop)
+        self.node.count_publishers.return_value = 1
+        self.entry = camera._CameraEntry(Mock(), None)
+        self.pool._ensure_camera = lambda *_: self.entry
+        self.encode = patch.object(camera, "encode_jpeg", return_value=b"jpeg")
+        self.encode.start()
+
+    def tearDown(self):
+        self.encode.stop()
+        self.pool.close()
+
+    def deliver(self):
+        with self.pool._condition:
+            self.entry.message = object()
+            self.entry.receipt = self.reading
+            self.pool._condition.notify_all()
+
+    async def test_frozen_zero_wait_and_current_cache(self):
+        progress = AsyncMock()
+        task = asyncio.create_task(self.pool.capture("camera", on_wait=progress))
+        await asyncio.sleep(.1)
+        progress.assert_awaited_once_with(self.reading)
+        self.assertFalse(task.done())
+        self.deliver()
+        self.assertEqual(await asyncio.wait_for(task, 1), b"jpeg")
+        await asyncio.sleep(.05)
+        self.assertEqual(await self.pool.capture("camera"), b"jpeg")
+
+    async def test_old_generation_cache_waits_for_new_delivery_and_reset_aborts(self):
+        self.deliver()
+        self.reading = (0, 2, 1)
+        task = asyncio.create_task(self.pool.capture("camera"))
+        await asyncio.sleep(.1)
+        self.assertFalse(task.done())
+        self.deliver()
+        self.assertEqual(await asyncio.wait_for(task, 1), b"jpeg")
+        self.reading = (0, 3, 1)
+        task = asyncio.create_task(self.pool.capture("camera"))
+        await asyncio.sleep(.05)
+        self.reading = (0, 4, 1)
+        with self.assertRaises(OSError):
+            await asyncio.wait_for(task, 1)
+
+    async def test_cancel_and_reference_timeout_stop_waiting(self):
+        task = asyncio.create_task(self.pool.capture("camera"))
+        await asyncio.sleep(.05)
+        task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await asyncio.wait_for(task, 1)
+        task = asyncio.create_task(self.pool.capture("camera"))
+        await asyncio.sleep(.05)
+        self.reading = (6_000_000_000, 1, 1)
+        with self.assertRaises(TimeoutError):
+            await asyncio.wait_for(task, 1)
+
+    async def test_publisher_loss_ends_a_paused_wait(self):
+        self.node.count_publishers.return_value = 0
+        with patch.object(camera, "_CAPTURE_TIMEOUT", .5):
+            with self.assertRaisesRegex(OSError, "publisher unavailable"):
+                await asyncio.wait_for(self.pool.capture("camera"), 2)
+
+    async def test_stream_loss_ends_a_paused_wait(self):
+        task = asyncio.create_task(self.pool.capture("camera"))
+        await asyncio.sleep(.1)
+        self.reading = None
+        with self.assertRaises(OSError):
+            await asyncio.wait_for(task, 1)
 
 
 class ServicePhaseTests(unittest.IsolatedAsyncioTestCase):
@@ -611,13 +720,14 @@ class ServicePhaseTests(unittest.IsolatedAsyncioTestCase):
         self.service = service
         self.cache = {}
         self.config = vlm.VlmConfig("http://localhost/v1", "test-secret", "fake-vision")
+        self.clock = Mock(read=Mock(return_value=(0, 1, 1)))
         self.capture = AsyncMock(return_value=b"image")
         self.judge = AsyncMock(return_value={"passed": True, "detail": "visible"})
         stack = ExitStack()
         self.addCleanup(stack.close)
         for target, name, value in ((service, "_config", self.config),
                                     (service, "_before_images", self.cache),
-                                    (service, "CAMERAS", SimpleNamespace(capture=self.capture)),
+                                    (service, "CAMERAS", SimpleNamespace(capture=self.capture, _reference=self.clock)),
                                     (service.vlm, "judge", self.judge),
                                     (service.camera, "save_verification_frame", Mock(return_value=Path("frame.jpg")))):
             stack.enter_context(patch.object(target, name, value))
@@ -696,6 +806,13 @@ class ServicePhaseTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(list(self.cache), ["second"])
         with self.assertRaisesRegex(RuntimeError, "unavailable"):
             await self.request("after", call_id="first")
+        self.judge.assert_not_called()
+
+    async def test_reset_between_frames_rejects_the_pair(self):
+        await self.request("before")
+        self.clock.read.return_value = (0, 2, 1)
+        with self.assertRaisesRegex(RuntimeError, "unavailable"):
+            await self.request("after")
         self.judge.assert_not_called()
 
     async def test_expired_before_makes_after_unavailable(self):

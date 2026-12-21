@@ -33,7 +33,8 @@ pub async fn dispatch_with_timeout(
     atlas: &mut AtlasClient,
     runtime: &PlanRuntime,
     plan_id: &str,
-    timeout: Option<Duration>,
+    timeout: Duration,
+    camera_wait: bool,
 ) -> CapabilityCallResult {
     if call.provider_id == self_provider_id {
         return builtin::execute(call, runtime, atlas, plan_id, None).await;
@@ -43,18 +44,20 @@ pub async fn dispatch_with_timeout(
         Ok(channel) => channel,
         Err(error) => return error_result(call, format!("{error:#}")),
     };
-    let execute = async {
-        let output = channel.call(serde_json::from_str(&call.args_json)?).await?;
+    let outcome = async {
+        let args = serde_json::from_str(&call.args_json)?;
+        let output = if camera_wait {
+            tokio::select! {
+                result = channel.call_with_progress_timeout(args, timeout) => result?,
+                _ = runtime.wait_for_cancel(plan_id) => anyhow::bail!("verification canceled"),
+            }
+        } else {
+            tokio::time::timeout(timeout, channel.call(args)).await??
+        };
         channel.close().await?;
         Ok::<_, anyhow::Error>(output.to_string())
-    };
-    let outcome = match timeout {
-        Some(duration) => tokio::time::timeout(duration, execute)
-            .await
-            .map_err(anyhow::Error::from)
-            .and_then(|r| r),
-        None => execute.await,
-    };
+    }
+    .await;
     match outcome {
         Ok(output) => CapabilityCallResult {
             call_id: call.call_id.clone(),

@@ -10,6 +10,10 @@ import threading
 import time
 from typing import Any, Callable
 
+from robonix_api._reference_time import _ReferenceClock
+
+from .core import check_reference
+
 RGB_CONTRACT = "robonix/primitive/camera/rgb"
 _CAPTURE_TIMEOUT = 5.0
 log = logging.getLogger(__name__)
@@ -76,18 +80,21 @@ class _CameraEntry:
     """Owns the subscription for as long as this camera is cached."""
     message: Any = None
     """Latest frame received from this provider."""
+    receipt: tuple[int, int, int] | None = None
+    """Reference timestamp, generation and subscription identity of the frame."""
 
 
 class CameraPool:
     """Keep one long-lived subscription per camera provider."""
 
-    def __init__(self, atlas: Callable[[], Any], consumer_id: str):
+    def __init__(self, atlas: Callable[[], Any], consumer_id: str, reference=None):
         self._atlas = atlas
         self._consumer_id = consumer_id
         self._condition = threading.Condition()
         self._entries: dict[str, _CameraEntry] = {}
         self._connecting: set[str] = set()
         self._closed = False
+        self._reference = _ReferenceClock(reference, consumer_id + "/reference")
 
     def _remaining(self, deadline, stop):
         if self._closed:
@@ -117,8 +124,11 @@ class CameraPool:
 
             def receive(message):
                 with self._condition:
+                    reading = self._reference.read()
+                    if reading is None:
+                        return
                     entry.message = message
-                    self._condition.notify_all()
+                    entry.receipt = reading
 
             with self._condition:
                 self._remaining(deadline, stop)
@@ -142,27 +152,50 @@ class CameraPool:
                 self._connecting.remove(provider_id)
                 self._condition.notify_all()
 
-    def capture_sync(self, provider_id, stop, deadline):
-        """Return the cached latest frame, waiting only for the first delivery."""
-        entry = self._ensure_camera(provider_id, deadline, stop)
-        with self._condition:
-            while entry.message is None:
-                self._condition.wait(timeout=self._remaining(deadline, stop))
-            message = entry.message
-        return encode_jpeg(message)
-
-    async def capture(self, provider_id):
-        """Read the shared latest-frame cache without blocking the MCP event loop."""
+    async def capture(self, provider_id, on_wait=None):
+        """Bound discovery in real time and frame freshness in reference time."""
         stop = threading.Event()
         deadline = time.monotonic() + _CAPTURE_TIMEOUT
         try:
-            return await asyncio.wait_for(
-                asyncio.to_thread(self.capture_sync, provider_id, stop, deadline), _CAPTURE_TIMEOUT,
+            entry = await asyncio.wait_for(
+                asyncio.to_thread(self._ensure_camera, provider_id, deadline, stop), _CAPTURE_TIMEOUT,
             )
         finally:
             with self._condition:
                 stop.set()
                 self._condition.notify_all()
+
+        start = self._reference.read()
+        if start is None:
+            raise OSError("Chronos reference unavailable")
+        last_publisher = time.monotonic()
+        next_check = last_publisher
+        while True:
+            with self._condition:
+                if self._closed:
+                    raise RuntimeError("camera pool is closed")
+                current = self._reference.read()
+                check_reference(start, current)
+                receipt = entry.receipt
+                if current[0] - start[0] >= 5_000_000_000:
+                    raise TimeoutError("camera observation timed out")
+                if (receipt is not None and receipt[1:] == current[1:]
+                        and 0 <= current[0] - receipt[0] <= 5_000_000_000):
+                    message = entry.message
+                    break
+            now = time.monotonic()
+            if self._reference.kind == "ros_time" and now >= next_check:
+                from robonix_api.ros import RosBackend
+                node = RosBackend.get().node
+                if await asyncio.wait_for(asyncio.to_thread(node.count_publishers, entry.channel.endpoint), 2):
+                    last_publisher = now
+                elif now - last_publisher >= _CAPTURE_TIMEOUT:
+                    raise OSError("camera ROS publisher unavailable")
+                if on_wait is not None:
+                    await asyncio.wait_for(on_wait(current), 2)
+                next_check = now + 1
+            await asyncio.sleep(0.05)
+        return await asyncio.wait_for(asyncio.to_thread(encode_jpeg, message), _CAPTURE_TIMEOUT)
 
     def close(self):
         """Stop ROS work and release all retained channels at service shutdown."""
@@ -175,3 +208,4 @@ class CameraPool:
             self._condition.notify_all()
         for entry in entries:
             entry.channel.close()
+        self._reference.close()

@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MulanPSL-2.0
 """MCP service and standard Robonix lifecycle entry point."""
+import asyncio
 import logging
 import time
 
@@ -24,10 +25,12 @@ BEFORE_TTL = 3600
 @service.on_init
 def init(cfg: dict):
     """Validate configuration without acquiring a camera or calling the model."""
-    global _config
+    global _config, CAMERAS
     _before_images.clear()
     try:
         _config = vlm.VlmConfig.parse(cfg.get("vlm"))
+        CAMERAS.close()
+        CAMERAS = camera.CameraPool(lambda: ATLAS, service.id, cfg.get("reference"))
     except (ValueError, TypeError) as exc:
         _config = None
         return Err(str(exc))
@@ -45,9 +48,15 @@ async def verify(req: Verify_Request) -> Verify_Response:
         raise ValueError("phase must be before or after")
 
     async def observe(provider_id):
-        jpeg = await CAMERAS.capture(provider_id)
+        async def on_wait(reading):
+            context = service._mcp_app.get_context()
+            await context.report_progress(progress=reading[0] / 1e9)
+
+        jpeg = await CAMERAS.capture(provider_id, on_wait=on_wait)
         try:
-            path = camera.save_verification_frame(f"{req.call_id}:{phase}:{provider_id}", jpeg)
+            path = await asyncio.wait_for(asyncio.to_thread(
+                camera.save_verification_frame, f"{req.call_id}:{phase}:{provider_id}", jpeg,
+            ), 5)
         except OSError as exc:
             log.warning("call_id=%r could not save verification frame (%s)",
                         req.call_id, type(exc).__name__)
@@ -55,12 +64,14 @@ async def verify(req: Verify_Request) -> Verify_Response:
             log.info("call_id=%r verification frame saved: %s", req.call_id, path)
         return jpeg
 
-    async def evaluate(envelope, images):
+    async def evaluate(envelope, images, identity):
         now = time.monotonic()
         for call_id, (created, _, _) in list(_before_images.items()):
             if now - created >= BEFORE_TTL:
                 del _before_images[call_id]
         context = {k: v for k, v in envelope.items() if k not in ("phase", "target_output")}
+        # Frames from different simulation runs cannot form a before/after pair.
+        context = (context, identity)
         if phase == "before":
             if req.call_id in _before_images:
                 raise ValueError("duplicate before image call_id")
@@ -78,7 +89,8 @@ async def verify(req: Verify_Request) -> Verify_Response:
             raise ValueError("before image context mismatch")
         return await vlm.judge(config, envelope, before, images)
 
-    result = await core.verify(req.call_id, req.args_json, observe, evaluate)
+    result = await core.verify(req.call_id, req.args_json, observe, evaluate,
+                               reference=CAMERAS._reference.read)
     return Verify_Response(**result)
 
 

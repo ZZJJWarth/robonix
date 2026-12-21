@@ -165,9 +165,9 @@ The decoded `args_json` envelope is:
 
 - Linux and ROS 2, defaulting to Humble; system Python with matching `rclpy` and `sensor_msgs`. Pillow and the other Python dependencies are installed at build time.
 - `ROS_DISTRO` selects an installed ROS distribution. `RMW_IMPLEMENTATION` and `ROS_DOMAIN_ID` must match the camera.
-- The first request for a camera waits for its first delivered frame; later requests immediately use the latest frame held by the shared subscription.
+- Camera waits and cached frames have a five-second reference-time limit. Set `reference.kind: ros_time` and optionally `reference.provider_id` (default `chronos`) to follow simulation time. A pause preserves a current frame. When waiting for a new frame, five real seconds without a ROS publisher end the wait. A clock reset or reconnection invalidates previous frames and pending verification.
 - Supported image encodings: `rgb8`, `bgr8`, `rgba8`, `bgra8`, and `mono8`. Dimensions, row stride, and payload length are validated. Depth and camera intrinsics are not required. Conversion does not depend on cv_bridge.
-- Fixed deadlines: 50 seconds overall, 5 seconds for observation, and 40 seconds for VLM evaluation, below Executor's 60-second verification timeout. These are implementation constants, not configurable YAML fields.
+- Discovery, JPEG conversion and file writes each have a five-second real deadline. Model evaluation has 40 real seconds. While waiting for a simulated camera, the verifier sends the reference reading over MCP so Executor can renew its 60-second deadline.
 - Two ordered images per configured camera and one model request per completed verification, with `temperature: 0`. The model endpoint must support that setting. No retries or multiple-view voting.
 
 ## Build and start

@@ -2,6 +2,8 @@
 
 `robonix-atlas` is Robonix's capability-discovery component — one of the 12 system components in the EAIOS whitepaper. It holds the catalog of every running primitive / service / skill and the contract interfaces each one provides.
 
+Rust MCP callers can use `channel.call_with_progress_timeout(request, timeout)` to renew a deadline on matching MCP progress. Dropping that wait requests cancellation. The channel stays allocated until completion is confirmed.
+
 ## What it owns
 
 - **Registration**: each capability provider calls `RegisterPrimitive` / `RegisterService` / `RegisterSkill` on startup, declares each interface with `DeclareCapability(contract_id, transport, endpoint, params)`, and pings `Heartbeat` while it stays alive.
