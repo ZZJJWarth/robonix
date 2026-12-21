@@ -4,6 +4,8 @@ Soma loads a single robot's `soma.yaml` and referenced URDF, then exposes them t
 
 Soma preserves the self-description as raw YAML and URDF for consumers. It also interprets the existing `robot.components` tree when normalizing a `robonix/primitive/health/stream` frame into `SomaHealthSnapshot`; this keeps health component paths and kinds aligned with the robot description. A fresh health-primitive frame takes precedence; if its TTL expires, Soma continues publishing the ROS runtime-state fallback.
 
+Soma retries deferred primitive and skill initialization through the shared launcher. The body API serves YAML and URDF during primitive startup. Periodic runtime snapshots start once Soma is ACTIVE. Set the package reference to `ros_time` to pause its startup budget with the simulator. See [rbnx](../../tools/rbnx/README.md) for timeout settings.
+
 ## Config
 
 When the deployment selects `system.chronos.core.reference.kind: ros_time`, Soma subscribes to Chronos through Atlas. In this mode joint, gripper and odometry samples age from their reference time at receipt in Soma. A paused clock preserves freshness, and a new generation discards old observations. Linux deployments keep using Unix sample timestamps, including the gripper acquisition stamp when supplied. Snapshot publication uses wall time and health-primitive leases use steady time.

@@ -19,7 +19,7 @@
 //     a `before` snapshot so callers can reason about "which provider
 //     appeared because of this spawn." Returns the provider plus every
 //     lifecycle Driver observed during declaration settling.
-//   * `call_driver_cmd` — one Driver(cmd) RPC against a freshly-connected
+//   * `call_driver_cmd` — Driver(cmd) with deferred startup retries on a single
 //     channel, no UI. Returns the response's `state` string.
 //   * `CMD_*` constants and the `DRIVER_*_TIMEOUT` values — single source
 //     of truth so rbnx + soma agree on the deadlines.
@@ -42,7 +42,10 @@
 
 use crate::pb::lifecycle::{DriverRequest, LifecycleDriver};
 use anyhow::{Context, Result};
-use robonix_atlas::client::AtlasClient;
+use robonix_atlas::client::{
+    AtlasClient,
+    channel::{Channel, ChannelContract},
+};
 use robonix_atlas::pb as atlas_pb;
 use robonix_scribe::{error, info, warn};
 use serde::{Deserialize, Serialize};
@@ -969,14 +972,156 @@ pub async fn wait_for_registration_core(
     }
 }
 
-/// Issue one `Driver(cmd)` RPC against a freshly-connected channel, then
-/// release the channel. Returns the response's `state` string on success;
-/// bails when ok=false or the RPC itself fails. Mirrors rbnx-cli's boot
-/// behaviour for both CMD_INIT and CMD_ACTIVATE so Soma drives the same
-/// lifecycle transitions.
-///
-/// `who` shows up in every error message so callers can attribute
-/// failures to a specific package without re-wrapping each return.
+fn driver_init_timeout() -> Duration {
+    std::env::var("ROBONIX_DRIVER_INIT_TIMEOUT_S")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .filter(|seconds| *seconds > 0)
+        .map(Duration::from_secs)
+        .unwrap_or(DRIVER_INIT_TIMEOUT)
+}
+
+/// Elapsed time within the current Chronos generation.
+#[derive(Default)]
+struct DriverReferenceDeadline {
+    /// Most recent available timestamp and generation.
+    previous: Option<(i64, u64)>,
+    /// Sum of forward steps since the last reset.
+    elapsed: Duration,
+}
+
+impl DriverReferenceDeadline {
+    fn observe(&mut self, timestamp_ns: i64, generation: u64, available: bool) -> Result<()> {
+        if !available {
+            return Ok(());
+        }
+        anyhow::ensure!(
+            timestamp_ns >= 0 && generation > 0,
+            "invalid Chronos reference reading"
+        );
+        if let Some((previous, previous_generation)) = self.previous {
+            if generation != previous_generation {
+                self.elapsed = Duration::ZERO;
+            } else {
+                anyhow::ensure!(
+                    timestamp_ns >= previous,
+                    "Chronos reference regressed without a generation change"
+                );
+                self.elapsed += Duration::from_nanos((timestamp_ns - previous) as u64);
+            }
+        }
+        self.previous = Some((timestamp_ns, generation));
+        Ok(())
+    }
+}
+
+/// A boot interruption can drop the caller while a channel is still open.
+struct StartupChannel<C: ChannelContract>(
+    /// Owned until close completes, including during cancellation.
+    Channel<C>,
+);
+
+impl<C: ChannelContract> Drop for StartupChannel<C> {
+    fn drop(&mut self) {
+        if !self.0.is_closed() {
+            let channel = self.0.clone();
+            tokio::spawn(async move {
+                if let Err(error) = channel.close().await {
+                    warn!("close startup channel: {error:#}");
+                }
+            });
+        }
+    }
+}
+
+/// Run startup work against the selected reference while bounding stream loss in real time.
+pub async fn within_startup_budget<T>(
+    atlas: AtlasClient,
+    provider: Option<&str>,
+    budget: Duration,
+    work: impl Future<Output = Result<T>>,
+) -> Result<T> {
+    use crate::pb::chronos::SystemChronosReferenceTime;
+    use tokio_stream::StreamExt;
+
+    let Some(provider) = provider else {
+        return tokio::time::timeout(budget, work)
+            .await
+            .with_context(|| format!("startup exceeded {budget:?} of real time"))?;
+    };
+    let reference = StartupChannel(
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            atlas.connect_channel::<SystemChronosReferenceTime>(
+                BOOT_CONSUMER_ID,
+                provider,
+                SystemChronosReferenceTime::ID,
+                atlas_pb::Transport::Grpc,
+            ),
+        )
+        .await
+        .context("connect to Chronos timed out")??,
+    );
+    let deadline = async {
+        let mut stream = tokio::time::timeout(Duration::from_secs(5), reference.0.call(()))
+            .await
+            .context("subscribe to Chronos timed out")??;
+        let mut clock = DriverReferenceDeadline::default();
+        let mut usable_until = tokio::time::Instant::now() + DRIVER_INIT_TIMEOUT;
+        while clock.elapsed < budget {
+            let stream_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            let reading = tokio::time::timeout_at(usable_until.min(stream_deadline), stream.next())
+                .await
+                .context("Chronos reference unavailable during startup")?
+                .context("Chronos reference stream ended")??;
+            if reading.available {
+                usable_until = tokio::time::Instant::now() + Duration::from_secs(5);
+            }
+            clock.observe(reading.timestamp_ns, reading.generation, reading.available)?;
+        }
+        anyhow::bail!("startup exceeded {budget:?} of reference time")
+    };
+    let result = tokio::select! {
+        result = deadline => result,
+        result = work => result,
+    };
+    reference.0.close().await.context("close Chronos channel")?;
+    result
+}
+
+fn deferred_budget(
+    config: &serde_json::Value,
+    default: Duration,
+) -> Result<(Option<&str>, Duration)> {
+    let budget = match config.get("sentinel_timeout_s") {
+        None => default,
+        Some(value) => {
+            let seconds = value
+                .as_f64()
+                .or_else(|| value.as_str()?.parse().ok())
+                .context("sentinel_timeout_s must be a positive number")?;
+            let duration = Duration::try_from_secs_f64(seconds)?;
+            anyhow::ensure!(!duration.is_zero(), "sentinel_timeout_s must be positive");
+            duration
+        }
+    };
+    let reference = &config["reference"];
+    let provider = match reference.get("kind").and_then(|v| v.as_str()) {
+        None if reference["kind"].is_null() => None,
+        Some("linux_system") => None,
+        Some("ros_time") => Some(match reference.get("provider_id") {
+            None => "chronos",
+            Some(id) => id
+                .as_str()
+                .filter(|s| !s.is_empty() && s.trim() == *s)
+                .context("invalid reference provider_id")?,
+        }),
+        _ => anyhow::bail!("reference kind must be linux_system or ros_time"),
+    };
+    Ok((provider, budget))
+}
+
+/// Retry deferred initialization and activation on the same Driver channel.
 pub async fn call_driver_cmd(
     atlas: &mut AtlasClient,
     provider_id: &str,
@@ -992,39 +1137,65 @@ pub async fn call_driver_cmd(
         CMD_SHUTDOWN => "SHUTDOWN",
         _ => "?",
     };
-    let channel = atlas
-        .connect_channel::<LifecycleDriver>(
-            BOOT_CONSUMER_ID,
-            provider_id,
-            driver_contract,
-            atlas_pb::Transport::Grpc,
+    let channel = StartupChannel(
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            atlas.connect_channel::<LifecycleDriver>(
+                BOOT_CONSUMER_ID,
+                provider_id,
+                driver_contract,
+                atlas_pb::Transport::Grpc,
+            ),
         )
         .await
-        .with_context(|| format!("[{who}] connect {driver_contract}"))?;
-    let result = tokio::time::timeout(
-        DRIVER_INIT_TIMEOUT,
-        channel.call(DriverRequest {
-            command: cmd,
-            config_json,
-        }),
-    )
-    .await;
-    if let Err(error) = channel.close().await {
-        robonix_scribe::warn!("[{who}] close Driver channel: {error:#}");
-    }
-    let r = result
-        .with_context(|| {
-            format!("[{who}] Driver(CMD_{cmd_name}) timed out after {DRIVER_INIT_TIMEOUT:?}")
-        })?
-        .with_context(|| format!("[{who}] Driver(CMD_{cmd_name}) RPC failed"))?;
-    if !r.ok {
-        anyhow::bail!(
-            "[{who}] Driver(CMD_{cmd_name}) returned ok=false (state={}, error={})",
-            r.state,
-            r.error
+        .context("Driver connection timed out")?
+        .with_context(|| format!("[{who}] connect {driver_contract}"))?,
+    );
+    let request = async |limit| {
+        let reply = tokio::time::timeout(
+            limit,
+            channel.0.call(DriverRequest {
+                command: cmd,
+                config_json: config_json.clone(),
+            }),
+        )
+        .await
+        .context("Driver RPC timed out")??;
+        anyhow::ensure!(
+            reply.ok || (matches!(cmd, CMD_INIT | CMD_ACTIVATE) && reply.state == "deferred"),
+            "returned ok=false (state={}, error={})",
+            reply.state,
+            reply.error
         );
+        Ok::<_, anyhow::Error>(reply)
+    };
+    let result = async {
+        let limit = driver_init_timeout();
+        let mut reply = request(limit).await?;
+        if reply.ok {
+            return Ok(reply.state);
+        }
+        let config = serde_json::from_str(&config_json)?;
+        let (provider, budget) = deferred_budget(&config, limit)?;
+        within_startup_budget(atlas.clone(), provider, budget, async {
+            let mut reason = String::new();
+            loop {
+                if reason != reply.error {
+                    info!("[{who}] Driver(CMD_{cmd_name}) deferred: {}", reply.error);
+                    reason = reply.error;
+                }
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                reply = request(Duration::from_secs(5)).await?;
+                if reply.ok {
+                    return Ok(reply.state);
+                }
+            }
+        })
+        .await
     }
-    Ok(r.state)
+    .await;
+    channel.0.close().await.context("close Driver channel")?;
+    result.with_context(|| format!("[{who}] Driver(CMD_{cmd_name})"))
 }
 
 #[cfg(test)]
@@ -1040,6 +1211,43 @@ mod tests {
 
     const SHARED: &str = "robonix/lifecycle/driver";
     const LEGACY: &str = "robonix/primitive/camera/driver";
+
+    #[test]
+    fn deferred_reference_budget_holds_during_pause_and_restarts_on_reset() {
+        let mut deadline = super::DriverReferenceDeadline::default();
+        deadline.observe(0, 1, true).unwrap();
+        for _ in 0..100 {
+            deadline.observe(0, 1, true).unwrap();
+        }
+        assert_eq!(deadline.elapsed, std::time::Duration::ZERO);
+        deadline.observe(2_000_000_000, 1, true).unwrap();
+        assert_eq!(deadline.elapsed, std::time::Duration::from_secs(2));
+        deadline.observe(9_000_000_000, 1, false).unwrap();
+        assert_eq!(deadline.elapsed, std::time::Duration::from_secs(2));
+        deadline.observe(0, 2, true).unwrap();
+        assert_eq!(deadline.elapsed, std::time::Duration::ZERO);
+        deadline.observe(1_000_000_000, 2, true).unwrap();
+        assert_eq!(deadline.elapsed, std::time::Duration::from_secs(1));
+        assert!(deadline.observe(0, 2, true).is_err());
+    }
+
+    #[test]
+    fn deferred_config_selects_provider_and_budget() {
+        use std::time::Duration;
+        let default = Duration::from_secs(90);
+        let config = serde_json::json!({"reference":{"kind":"ros_time","provider_id":"sim"},"sentinel_timeout_s":"2.5"});
+        assert_eq!(
+            super::deferred_budget(&config, default).unwrap(),
+            (Some("sim"), Duration::from_millis(2500))
+        );
+        assert_eq!(
+            super::deferred_budget(&serde_json::json!({}), default).unwrap(),
+            (None, default)
+        );
+        assert!(
+            super::deferred_budget(&serde_json::json!({"sentinel_timeout_s":0}), default).is_err()
+        );
+    }
 
     fn transport_check(capabilities: &[(&str, &[&str])]) -> CapabilityTransportCheck {
         let manifest = crate::manifest::Manifest {

@@ -259,15 +259,6 @@ async fn main() -> Result<()> {
     // collector only starts once soma is ACTIVE, further down.
     let health_body = Arc::clone(&body);
     let health_service = Arc::clone(&svc);
-    let snapshot_task = tokio::spawn(async move {
-        let mut tick = tokio::time::interval(Duration::from_millis(500));
-        loop {
-            tick.tick().await;
-            if let Err(error) = snapshot_service.publish_runtime_snapshot().await {
-                robonix_scribe::error!("[soma/state] snapshot publication failed: {error:#}");
-            }
-        }
-    });
     let (body_shutdown_tx, body_shutdown_rx) = tokio::sync::oneshot::channel();
     let lifecycle = SystemLifecycleDriver::new(atlas.clone(), config.provider_id.clone());
     let body_lifecycle = lifecycle.clone();
@@ -464,6 +455,16 @@ async fn main() -> Result<()> {
         launcher.stop_all().await?;
         return Err(error);
     }
+    // A deferred primitive can hold stage 1 open before Soma subscribes to Chronos.
+    let snapshot_task = tokio::spawn(async move {
+        let mut tick = tokio::time::interval(Duration::from_millis(500));
+        loop {
+            tick.tick().await;
+            if let Err(error) = snapshot_service.publish_runtime_snapshot().await {
+                robonix_scribe::error!("[soma/state] snapshot publication failed: {error:#}");
+            }
+        }
+    });
     let (health_shutdown, health_stop) = tokio::sync::watch::channel(false);
     let health_task = {
         // Started only after ACTIVE, so Atlas discovery already sees the

@@ -167,6 +167,10 @@ Package instance settings belong in the deployment manifest's nested `config:` m
 
 Each primitive, service, or skill entry's `name` is its Atlas provider id and must be non-empty, whitespace-normalized, and unique across those package sections. `rbnx boot` passes that identity to the package as `RBNX_INSTANCE_NAME`; the Python SDK uses it for registration, capability declaration, heartbeat, and lifecycle state while preserving the package's source-level id for standalone `rbnx start`. Startup waits up to 60 seconds (override with `ROBONIX_DRIVER_REGISTER_TIMEOUT_S`) for a fresh registration of that exact id, so unrelated providers that register concurrently cannot receive the instance's lifecycle config. If that id is already live in Atlas before spawn, startup fails rather than taking over the existing provider.
 
+When INIT or ACTIVATE returns `Deferred`, the launcher retries on the same Driver channel every second. The package's `sentinel_timeout_s` sets the wait budget, defaulting to `ROBONIX_DRIVER_INIT_TIMEOUT_S`. Set `reference.kind` to `ros_time` and optionally `reference.provider_id` (default `chronos`) in the package config to pause that budget with the simulator. A reference reset restarts the budget. The first available sample can take up to 90 real seconds. Individual retries, gaps in the Chronos stream and loss of an established reference each have a five-second real-time limit.
+
+The two 180-second Soma startup waits use `system.chronos.core.reference.kind` from the deployment. Configure the package reference separately.
+
 Soma's package launcher shares the lifecycle Driver calls used by `rbnx start`, `rbnx boot`, and managed shutdown. These calls use Atlas `connect_channel`.
 
 If `rbnx shutdown` cannot confirm that a component stopped, it logs the component, its PGID and the failed check, keeps `rbnx-boot/state.json` and exits with an error. A process that exits while being inspected counts as stopped.

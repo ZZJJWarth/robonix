@@ -52,39 +52,18 @@ use std::time::{Duration, Instant};
 use tokio::io::AsyncBufReadExt;
 use tokio::process::{Child, Command};
 use tokio::signal::unix::{SignalKind, signal};
-use tonic::transport::Endpoint;
 use uuid::Uuid;
 
 use robonix_scribe as scribe;
 
-use crate::pb::lifecycle::{DriverRequest, LifecycleDriver};
-
 use super::teardown;
+use robonix_cli::launch::{
+    BOOT_CONSUMER_ID, CMD_ACTIVATE, CMD_INIT, call_driver_cmd, within_startup_budget,
+};
 
-// Driver.srv command discriminators (mirrors lifecycle/srv/Driver.srv).
-const CMD_INIT: u32 = 0;
-const CMD_ACTIVATE: u32 = 1;
-#[allow(dead_code)]
-const CMD_DEACTIVATE: u32 = 2;
-#[allow(dead_code)]
-const CMD_SHUTDOWN: u32 = 3;
-// Default Driver(CMD_INIT) deadline. Webots CI can override this with
-// ROBONIX_DRIVER_INIT_TIMEOUT_S for real stacks whose lifecycle bringup may
-// exceed 90s on a cold self-hosted runner.
-const DEFAULT_DRIVER_INIT_TIMEOUT: Duration = Duration::from_secs(90);
-const DEPLOY_CONSUMER_ID: &str = "rbnx-cli/deploy";
 const DEFAULT_EXECUTOR_LISTEN: &str = "127.0.0.1:50061";
 
 pub(super) use robonix_cli::manifest::is_builtin_system;
-
-fn driver_init_timeout() -> Duration {
-    std::env::var("ROBONIX_DRIVER_INIT_TIMEOUT_S")
-        .ok()
-        .and_then(|s| s.parse::<u64>().ok())
-        .filter(|secs| *secs > 0)
-        .map(Duration::from_secs)
-        .unwrap_or(DEFAULT_DRIVER_INIT_TIMEOUT)
-}
 
 // ── Deploy manifest schema (subset used by this orchestrator) ───────────
 
@@ -105,6 +84,15 @@ struct DeployManifest {
     service: Vec<PackageEntry>,
     #[serde(default)]
     skill: Vec<PackageEntry>,
+}
+
+impl DeployManifest {
+    fn reference_provider(&self) -> Option<&str> {
+        self.system
+            .get("chronos")
+            .filter(|config| config["core"]["reference"]["kind"].as_str() == Some("ros_time"))
+            .map(|config| config["provider_id"].as_str().unwrap_or("chronos"))
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -2873,7 +2861,7 @@ pub async fn execute(
                     // We just pushed the soma `Spawned` above; grab a
                     // mutable borrow on its Child so the stage-1 waiter
                     // can `try_wait()` per tick. Without this the waiter
-                    // sits for the full SOMA_STAGE1_TIMEOUT even when
+                    // sits for the full startup budget even when
                     // soma exited immediately (e.g. `missing robot_yaml`
                     // config error). The unwrap is safe: we just pushed.
                     let soma_child = &mut children
@@ -2881,18 +2869,24 @@ pub async fn execute(
                         .expect("soma Spawned pushed above")
                         .child;
                     let mut transport_checks = load_transport_checks(&deploy.primitive, &spawn_env);
-                    wait_for_soma_stage1(
-                        &mut stage1_atlas,
-                        &deploy
-                            .primitive
-                            .iter()
-                            .map(|entry| entry.name.clone())
-                            .collect::<Vec<_>>(),
-                        soma_child,
-                        &log_dir,
-                        &mut transport_checks,
+                    within_startup_budget(
+                        stage1_atlas.clone(),
+                        deploy.reference_provider(),
+                        Duration::from_secs(180),
+                        wait_for_soma_stage1(
+                            &mut stage1_atlas,
+                            &deploy
+                                .primitive
+                                .iter()
+                                .map(|entry| entry.name.clone())
+                                .collect::<Vec<_>>(),
+                            soma_child,
+                            &log_dir,
+                            &mut transport_checks,
+                        ),
                     )
-                    .await?;
+                    .await
+                    .context("wait for Soma primitives")?;
 
                     // soma just finished stage 1 (all primitives ACTIVE). The
                     // next thing the operator sees on this terminal is the
@@ -3055,16 +3049,27 @@ pub async fn execute(
                     "soma".to_string(),
                     format!("start skill packages: {e:#}"),
                 ));
-            } else if let Err(e) = wait_for_soma_skills(
-                &mut atlas,
-                &deploy
-                    .skill
-                    .iter()
-                    .map(|entry| entry.name.clone())
-                    .collect::<Vec<_>>(),
-                &mut transport_checks,
-            )
-            .await
+            } else if !deploy.skill.is_empty()
+                && let Err(e) = within_startup_budget(
+                    atlas.clone(),
+                    deploy.reference_provider(),
+                    Duration::from_secs(180),
+                    wait_for_soma_skills(
+                        &mut atlas,
+                        &mut children
+                            .iter_mut()
+                            .find(|child| child.name == "soma")
+                            .context("Soma process was not started")?
+                            .child,
+                        &deploy
+                            .skill
+                            .iter()
+                            .map(|entry| entry.name.clone())
+                            .collect::<Vec<_>>(),
+                        &mut transport_checks,
+                    ),
+                )
+                .await
             {
                 failures.push(("skill".to_string(), "soma".to_string(), format!("{e:#}")));
             }
@@ -3831,6 +3836,7 @@ async fn init_spawned(
     sp.driver_contract = Some(driver_contract.clone());
     sp.config_json = Some(config_json.clone());
 
+    let who = format!("{component}/{pkg_label}");
     let display_label = short_label(&pkg_label, component);
     let init_state = match with_spinner(
         display_label,
@@ -3839,10 +3845,9 @@ async fn init_spawned(
             atlas,
             &provider_id,
             &driver_contract,
-            component,
-            &pkg_label,
             CMD_INIT,
             config_json.clone(),
+            &who,
         ),
     )
     .await
@@ -3875,10 +3880,9 @@ async fn init_spawned(
             atlas,
             &provider_id,
             &driver_contract,
-            component,
-            &pkg_label,
             CMD_ACTIVATE,
             config_json,
+            &who,
         ),
     )
     .await
@@ -4006,6 +4010,22 @@ async fn observe_package_transports(atlas: &mut AtlasClient, spawned: &mut Spawn
     }
 }
 
+async fn startup_provider(
+    atlas: &mut AtlasClient,
+    name: &str,
+    contract: &str,
+    transport: atlas_pb::Transport,
+) -> Result<Option<atlas_pb::CapabilityProvider>> {
+    let providers = tokio::time::timeout(
+        Duration::from_secs(2),
+        atlas.query_capabilities(name, contract, transport),
+    )
+    .await
+    .with_context(|| format!("readiness query for '{name}' timed out"))?
+    .with_context(|| format!("poll '{name}' during Soma startup"))?;
+    Ok(providers.into_iter().find(|p| p.id == name))
+}
+
 async fn wait_for_soma_stage1(
     atlas: &mut AtlasClient,
     primitive_names: &[String],
@@ -4015,11 +4035,9 @@ async fn wait_for_soma_stage1(
 ) -> Result<()> {
     const SPINNER_TICK: Duration = Duration::from_millis(100);
     const POLLS_PER_TICK: usize = 5; // poll atlas every 500 ms
-    const SOMA_STAGE1_TIMEOUT: Duration = Duration::from_secs(180);
     const SOMA_GET_YAML_CONTRACT: &str = "robonix/system/soma/get_yaml";
 
     let started = Instant::now();
-    let deadline = started + SOMA_STAGE1_TIMEOUT;
     let mut frame: usize = 0;
     let mut observed_states: HashMap<String, i32> = HashMap::new();
     let mut active_primitives: HashSet<String> = HashSet::new();
@@ -4048,10 +4066,10 @@ async fn wait_for_soma_stage1(
         // (typically: `missing robot_yaml`, `read Soma config`, port
         // bind failure), surface that immediately with the tail of
         // its own log rather than sitting on this spinner for the
-        // full SOMA_STAGE1_TIMEOUT (180s) which frustrates operators
+        // full startup budget which frustrates operators
         // and blocks CI. try_wait is non-blocking; Ok(Some(_)) means
         // the child has been reaped and the OS-level status is known.
-        if let Ok(Some(status)) = soma_child.try_wait() {
+        if let Some(status) = soma_child.try_wait().context("check Soma process")? {
             let mut provider_failures = Vec::new();
             for name in primitive_names {
                 let log_file = log_dir.join(format!("{name}.log"));
@@ -4107,11 +4125,8 @@ async fn wait_for_soma_stage1(
         }
         if frame.is_multiple_of(POLLS_PER_TICK) {
             for name in primitive_names {
-                let providers = atlas
-                    .query_capabilities(name, "", atlas_pb::Transport::Unspecified)
-                    .await
-                    .with_context(|| format!("poll primitive '{name}' during Soma bring-up"))?;
-                let Some(provider) = providers.into_iter().find(|provider| provider.id == *name)
+                let Some(provider) =
+                    startup_provider(atlas, name, "", atlas_pb::Transport::Unspecified).await?
                 else {
                     continue;
                 };
@@ -4137,11 +4152,13 @@ async fn wait_for_soma_stage1(
                     }
                 }
             }
-            let providers = atlas
-                .query_capabilities("soma", SOMA_GET_YAML_CONTRACT, atlas_pb::Transport::Grpc)
-                .await
-                .context("wait for Soma primitive readiness")?;
-            if let Some(soma) = providers.into_iter().find(|p| p.id == "soma")
+            if let Some(soma) = startup_provider(
+                atlas,
+                "soma",
+                SOMA_GET_YAML_CONTRACT,
+                atlas_pb::Transport::Grpc,
+            )
+            .await?
                 && soma.state == atlas_pb::LifecycleState::StateActive as i32
                 && soma_grpc_ready(atlas, SOMA_GET_YAML_CONTRACT).await
             {
@@ -4152,19 +4169,6 @@ async fn wait_for_soma_stage1(
                 }
                 return Ok(());
             }
-        }
-        if Instant::now() >= deadline {
-            output::boot_fail(
-                "primitive",
-                &format!(
-                    "timeout after {:?}; service bring-up needs primitives ACTIVE first",
-                    SOMA_STAGE1_TIMEOUT
-                ),
-            );
-            anyhow::bail!(
-                "Soma primitive bring-up did not become ready within {:?}; refusing to start service packages before primitives are ready",
-                SOMA_STAGE1_TIMEOUT
-            );
         }
         tokio::time::sleep(SPINNER_TICK).await;
         frame = frame.wrapping_add(1);
@@ -4189,35 +4193,32 @@ fn lifecycle_state_label(state: i32) -> &'static str {
 
 async fn wait_for_soma_skills(
     atlas: &mut AtlasClient,
+    soma_child: &mut Child,
     skill_names: &[String],
     transport_checks: &mut HashMap<String, CapabilityTransportCheck>,
 ) -> Result<()> {
-    const TIMEOUT: Duration = Duration::from_secs(180);
-    if skill_names.is_empty() {
-        return Ok(());
-    }
-    let deadline = Instant::now() + TIMEOUT;
     let mut observed_states: HashMap<String, i32> = HashMap::new();
-    let mut ready: HashSet<String> = HashSet::new();
-    while Instant::now() < deadline {
+    loop {
+        if let Some(status) = soma_child.try_wait().context("check Soma process")? {
+            anyhow::bail!("Soma exited with {status} during skill startup, see soma.log");
+        }
+        let mut ready = 0;
         for name in skill_names {
-            let providers = atlas
-                .query_capabilities(name, "", atlas_pb::Transport::Unspecified)
-                .await
-                .with_context(|| format!("poll skill '{name}' during soma bring-up"))?;
-            let Some(provider) = providers.into_iter().find(|provider| provider.id == *name) else {
+            let Some(provider) =
+                startup_provider(atlas, name, "", atlas_pb::Transport::Unspecified).await?
+            else {
                 continue;
             };
             if let Some(check) = transport_checks.get_mut(name) {
                 warn_capability_transports(check, &provider);
             }
+            let is_ready = provider.state == atlas_pb::LifecycleState::StateInactive as i32
+                || provider.state == atlas_pb::LifecycleState::StateActive as i32;
+            ready += usize::from(is_ready);
             if observed_states.insert(name.clone(), provider.state) != Some(provider.state) {
                 let state = lifecycle_state_label(provider.state);
-                if provider.state == atlas_pb::LifecycleState::StateInactive as i32
-                    || provider.state == atlas_pb::LifecycleState::StateActive as i32
-                {
+                if is_ready {
                     output::boot_ok(name, state);
-                    ready.insert(name.clone());
                 } else if provider.state == atlas_pb::LifecycleState::StateError as i32 {
                     output::boot_fail(name, "ERROR; see soma.log and provider log");
                     anyhow::bail!("skill '{name}' entered ERROR during Soma bring-up");
@@ -4226,26 +4227,11 @@ async fn wait_for_soma_skills(
                 }
             }
         }
-        if ready.len() == skill_names.len() {
+        if ready == skill_names.len() {
             return Ok(());
         }
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
-    let pending = skill_names
-        .iter()
-        .filter(|name| !ready.contains(*name))
-        .cloned()
-        .collect::<Vec<_>>();
-    for name in &pending {
-        output::boot_fail(
-            name,
-            "registration/INIT timeout; see soma.log and provider log",
-        );
-    }
-    anyhow::bail!(
-        "Soma skill bring-up timed out after {TIMEOUT:?}: {}",
-        pending.join(", ")
-    )
 }
 
 /// Read the last `max_lines` lines of a file for embedding into an
@@ -4314,30 +4300,23 @@ fn read_provider_exit_summary(path: &Path) -> Option<String> {
 }
 
 async fn soma_grpc_ready(atlas: &mut AtlasClient, contract_id: &str) -> bool {
-    let Ok((channel_id, endpoint, _params)) = atlas
-        .connect_capability(
-            DEPLOY_CONSUMER_ID,
+    let Ok(Ok(channel)) = tokio::time::timeout(
+        Duration::from_secs(2),
+        atlas.connect_channel::<crate::pb::soma::SystemSomaGetYaml>(
+            BOOT_CONSUMER_ID,
             "soma",
             contract_id,
             atlas_pb::Transport::Grpc,
-        )
-        .await
+        ),
+    )
+    .await
     else {
         return false;
     };
-    let normalized = if endpoint.starts_with("http") {
-        endpoint
-    } else {
-        format!("http://{endpoint}")
-    };
-    let ready = match Endpoint::new(normalized.clone()) {
-        Ok(endpoint) => tokio::time::timeout(Duration::from_secs(1), endpoint.connect())
-            .await
-            .is_ok_and(|r| r.is_ok()),
-        Err(_) => false,
-    };
-    let _ = atlas.disconnect_capability(&channel_id).await;
-    ready
+    if let Err(error) = channel.close().await {
+        scribe::warn!("close Soma readiness channel: {error:#}");
+    }
+    true
 }
 
 /// Write the `stage2\n` trigger into the pipe rbnx and soma share
@@ -4367,63 +4346,6 @@ fn write_stage2_trigger(writer: &mut Option<std::fs::File>) -> Result<()> {
     // spawns skills, and their MCP tools/caps register) is verified
     // downstream by the boot-poll cap-wait loop, not here.
     Ok(())
-}
-
-/// Issue one Driver(cmd) RPC against a freshly-connected channel, then
-/// release the channel. Returns the response's `state` string on success;
-/// bail-errors when ok=false or the RPC itself fails. Used by the boot
-/// path for both CMD_INIT and CMD_ACTIVATE, with identical timeout / channel
-/// hygiene.
-async fn call_driver_cmd(
-    atlas: &mut AtlasClient,
-    provider_id: &str,
-    driver_contract: &str,
-    component: &str,
-    pkg_label: &str,
-    cmd: u32,
-    config_json: String,
-) -> Result<String> {
-    let cmd_name = match cmd {
-        CMD_INIT => "INIT",
-        CMD_ACTIVATE => "ACTIVATE",
-        CMD_DEACTIVATE => "DEACTIVATE",
-        CMD_SHUTDOWN => "SHUTDOWN",
-        _ => "?",
-    };
-    let channel = atlas
-        .connect_channel::<LifecycleDriver>(
-            DEPLOY_CONSUMER_ID,
-            provider_id,
-            driver_contract,
-            atlas_pb::Transport::Grpc,
-        )
-        .await
-        .with_context(|| format!("[{component}/{pkg_label}] connect {driver_contract}"))?;
-    let driver_timeout = driver_init_timeout();
-    let result = tokio::time::timeout(
-        driver_timeout,
-        channel.call(DriverRequest {
-            command: cmd,
-            config_json,
-        }),
-    )
-    .await;
-    if let Err(error) = channel.close().await {
-        scribe::warn!("[{component}/{pkg_label}] close Driver channel: {error:#}");
-    }
-    let r = result
-        .with_context(|| {
-            format!("[{component}/{pkg_label}] Driver(CMD_{cmd_name}) timed out after {driver_timeout:?}")
-        })?
-        .with_context(|| format!("[{component}/{pkg_label}] Driver(CMD_{cmd_name}) RPC failed"))?;
-    if !r.ok {
-        anyhow::bail!(
-            "[{component}/{pkg_label}] Driver(CMD_{cmd_name}) returned ok=false (state={}, error={})",
-            r.state,
-            r.error
-        );
-    }
-    Ok(r.state)
 }
 
 /// Strip the leading `<component>_` from the boot-log pkg_label.
